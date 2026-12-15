@@ -3,15 +3,17 @@ import os
 import random
 import sys
 import time
+from http import HTTPStatus
 
 import requests
 import vk_api
 from dotenv import load_dotenv
 
-from exceptions import APIRequestError, APIResponseError, UnexpectedStatusError
+from exceptions import (APIRequestError, APIResponseError, MissingTokenError,
+                        UnexpectedStatusError)
+
 
 load_dotenv()
-
 
 PRACTICUM_TOKEN = os.getenv('PRACTICUM_TOKEN')
 VK_TOKEN = os.getenv('VK_TOKEN')
@@ -45,18 +47,18 @@ def check_tokens():
         'VK_TOKEN': VK_TOKEN,
         'VK_USER_ID': VK_USER_ID,
     }
-    tokens_ok = True
     for name, value in required.items():
         if not value:
-            logger.critical(
+            message = (
                 f'Отсутствует обязательная переменная окружения: {name!r}'
             )
-            tokens_ok = False
-    return tokens_ok
+            logger.critical(message)
+            raise MissingTokenError(message)
 
 
 def send_message(vk, message):
     """Отправляет сообщение в VK-чат пользователя."""
+    logger.info(f'Начата отправка сообщения в VK: "{message}"')
     payload = {
         'user_id': VK_USER_ID,
         'message': message,
@@ -64,8 +66,13 @@ def send_message(vk, message):
     }
     try:
         vk.messages.send(**payload)
-    except Exception as error:
+    except (vk_api.exceptions.ApiError, requests.RequestException) as error:
         logger.error(f'Сбой при отправке сообщения в VK: {error}')
+        return False
+    except Exception as error:
+        logger.error(
+            f'Неизвестная ошибка при отправке сообщения в VK: {error}'
+        )
         return False
     logger.debug(f'Бот отправил сообщение "{message}"')
     return True
@@ -74,16 +81,20 @@ def send_message(vk, message):
 def get_api_answer(timestamp):
     """Делает запрос к эндпоинту API сервиса Практикум Домашка."""
     payload = {'from_date': timestamp}
+    logger.info(
+        f'Запрос к API: адрес {ENDPOINT}, заголовки {HEADERS}, '
+        f'параметры {payload}'
+    )
     try:
         response = requests.get(ENDPOINT, headers=HEADERS, params=payload)
     except requests.RequestException as error:
         raise APIRequestError(
             f'Ошибка при запросе к эндпоинту {ENDPOINT}: {error}'
         )
-    if response.status_code != 200:
+    if response.status_code != HTTPStatus.OK:
         raise APIRequestError(
-            f'Эндпоинт {ENDPOINT} недоступен. '
-            f'Код ответа API: {response.status_code}'
+            f'Эндпоинт {ENDPOINT} вернул код ответа API: '
+            f'{response.status_code}, ожидался: {HTTPStatus.OK}'
         )
     return response.json()
 
@@ -91,73 +102,61 @@ def get_api_answer(timestamp):
 def check_response(response):
     """Проверяет ответ API на соответствие документации."""
     if not isinstance(response, dict):
-        raise APIResponseError('В ответе API ожидался словарь')
-    if 'current_date' not in response:
-        raise APIResponseError('Ключ "current_date" отсутствует в ответе API')
-    if 'homeworks' not in response:
-        raise APIResponseError('Ключ "homeworks" отсутствует в ответе API')
-    if not isinstance(response['homeworks'], list):
         raise APIResponseError(
-            'Под ключом "homeworks" в ответе API ожидался список'
+            f'В ответе API ожидался словарь, получен {type(response)}'
         )
-    return response['homeworks']
+    homeworks = response.get('homeworks')
+    if homeworks is None:
+        raise APIResponseError('Ключ "homeworks" отсутствует в ответе API')
+    if not isinstance(homeworks, list):
+        raise APIResponseError(
+            f'Под ключом "homeworks" в ответе API ожидался список, '
+            f'получен {type(homeworks)}'
+        )
+    if response.get('current_date') is None:
+        logger.warning('Ключ "current_date" отсутствует в ответе API')
+    return homeworks
 
 
 def parse_status(homework):
     """Извлекает из информации о домашней работе её статус."""
     if 'status' not in homework:
-        logger.error('Ключ "status" отсутствует в ответе API')
         raise KeyError('Ключ "status" отсутствует в ответе API')
     if 'homework_name' not in homework:
-        logger.error('Ключ "homework_name" отсутствует в ответе API')
         raise KeyError('Ключ "homework_name" отсутствует в ответе API')
 
     homework_name = homework['homework_name']
     homework_status = homework['status']
 
     if homework_status not in HOMEWORK_VERDICTS:
-        message = f'Неожиданный статус домашней работы: {homework_status!r}'
-        logger.error(message)
-        raise UnexpectedStatusError(message)
+        raise UnexpectedStatusError(
+            f'Неожиданный статус домашней работы: {homework_status!r}'
+        )
 
     verdict = HOMEWORK_VERDICTS[homework_status]
     return f'Изменился статус проверки работы "{homework_name}". {verdict}'
 
 
-def send_status_update(vk, homework, last_statuses):
-    """Отправляет уведомление о статусе одной работы, если статус изменился."""
-    homework_name = homework['homework_name']
-    current_status = homework['status']
-    if last_statuses.get(homework_name) != current_status:
-        message = parse_status(homework)
-        try:
-            send_message(vk, message)
-        except Exception as sending_error:
-            logger.error(
-                f'Не удалось отправить сообщение в VK: {sending_error}'
-            )
-        last_statuses[homework_name] = current_status
+def send_status_update(vk, homework):
+    """Отправляет уведомление о статусе одной домашней работы."""
+    message = parse_status(homework)
+    return send_message(vk, message)
 
 
-def process_updates(vk, homeworks, last_statuses):
+def process_updates(vk, homeworks):
     """Обрабатывает список обновлений статусов домашних работ."""
     if not homeworks:
         logger.debug('В ответе нет новых статусов.')
         return
     for homework in homeworks:
-        send_status_update(vk, homework, last_statuses)
+        send_status_update(vk, homework)
 
 
 def process_error(vk, error, last_error_message):
     """Логирует ошибку и один раз отправляет сообщение о ней в VK."""
     message = f'Сбой в работе программы: {error}'
     if message != last_error_message:
-        try:
-            send_message(vk, message)
-        except Exception as sending_error:
-            logger.error(
-                f'Не удалось отправить сообщение в VK: {sending_error}'
-            )
+        send_message(vk, message)
         last_error_message = message
     logger.error(message)
     return last_error_message
@@ -165,32 +164,32 @@ def process_error(vk, error, last_error_message):
 
 def main():
     """Основная логика работы бота."""
-    if not check_tokens():
-        logger.critical('Программа принудительно остановлена.')
-        sys.exit(1)
+    check_tokens()
 
-    try:
-        vk_session = vk_api.VkApi(token=VK_TOKEN)
-        vk = vk_session.get_api()
-    except Exception as error:
-        logger.error(f'Не удалось инициализировать сессию VK: {error}')
-        sys.exit(1)
+    vk_session = vk_api.VkApi(token=VK_TOKEN)
+    vk = vk_session.get_api()
 
     timestamp = int(time.time())
-    last_statuses = {}
     last_error_message = ''
 
     while True:
         try:
             response = get_api_answer(timestamp)
             homeworks = check_response(response)
-            process_updates(vk, homeworks, last_statuses)
-            timestamp = response['current_date']
+            if process_updates(vk, homeworks):
+                timestamp = response.get('current_date', timestamp)
         except Exception as error:
             last_error_message = process_error(vk, error, last_error_message)
-
-        time.sleep(RETRY_PERIOD)
+        finally:
+            time.sleep(RETRY_PERIOD)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        logger.info('Работа бота остановлена по требованию пользователя.')
+        sys.exit(0)
+    except Exception as error:
+        logger.critical(f'Программа аварийно завершилась: {error}')
+        sys.exit(1)

@@ -12,3 +12,7 @@ class APIResponseError(HomeworkBotError, TypeError):
 
 class UnexpectedStatusError(HomeworkBotError, ValueError):
     """Неожиданный статус домашней работы в ответе API."""
+
+
+class MissingTokenError(HomeworkBotError):
+    """Отсутствует обязательная переменная окружения."""
